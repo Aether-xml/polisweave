@@ -1,0 +1,274 @@
+import math
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+@dataclass
+class PolisConfig:
+    vocab_size: int = 328
+    max_seq_len: int = 1536
+    d_model: int = 384
+    n_heads: int = 6
+    n_kv_heads: int = 2
+    d_ff: int = 1152
+    n_layers: int = 16
+    # Looped ablation desteği (n_loops=1 standart Wide-Shallow 16L)
+    n_prelude: int = 2
+    n_loop_layers: int = 4
+    n_loops: int = 1
+    n_coda: int = 2
+    mtp_depth: int = 3
+    rope_theta: float = 10000.0
+    softcap: float = 30.0
+    dropout: float = 0.0
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (out * self.weight.float()).to(x.dtype)
+
+
+def precompute_rope(max_len: int, head_dim: int, theta: float = 10000.0):
+    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+    t = torch.arange(max_len, dtype=torch.float32)
+    freqs = torch.outer(t, inv_freq)
+    return torch.cos(freqs), torch.sin(freqs)
+
+
+def apply_rope(x: torch.Tensor, pos_ids: torch.Tensor, cos_cache: torch.Tensor, sin_cache: torch.Tensor) -> torch.Tensor:
+    # x: (B, H, S, D), pos_ids: (B, S)
+    pos = pos_ids.clamp(0, cos_cache.size(0) - 1)
+    cos = cos_cache[pos].unsqueeze(1)  # (B, 1, S, D/2)
+    sin = sin_cache[pos].unsqueeze(1)
+    xf = x.float()
+    x1, x2 = xf[..., : xf.size(-1) // 2], xf[..., xf.size(-1) // 2 :]
+    out = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    return out.to(x.dtype)
+
+
+class CausalPrefixAttention(nn.Module):
+    def __init__(self, cfg: PolisConfig):
+        super().__init__()
+        self.n_heads = cfg.n_heads
+        self.n_kv_heads = cfg.n_kv_heads
+        self.n_rep = cfg.n_heads // cfg.n_kv_heads
+        self.head_dim = cfg.d_model // cfg.n_heads
+        self.kv_dim = self.n_kv_heads * self.head_dim
+
+        self.wq = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.wk = nn.Linear(cfg.d_model, self.kv_dim, bias=False)
+        self.wv = nn.Linear(cfg.d_model, self.kv_dim, bias=False)
+        self.wo = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.ve_gate = nn.Parameter(torch.tensor(0.25))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        pos_ids: torch.Tensor,
+        cos_cache: torch.Tensor,
+        sin_cache: torch.Tensor,
+        attn_mask: Optional[torch.Tensor],
+        ve: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        B, S, _ = x.shape
+        q = self.wq(x).view(B, S, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.wk(x).view(B, S, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.wv(x).view(B, S, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        if ve is not None:
+            v = v + self.ve_gate * ve.view(B, S, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        q = apply_rope(self.q_norm(q), pos_ids, cos_cache, sin_cache)
+        k = apply_rope(self.k_norm(k), pos_ids, cos_cache, sin_cache)
+
+        if self.n_rep > 1:
+            k = k.repeat_interleave(self.n_rep, dim=1)
+            v = v.repeat_interleave(self.n_rep, dim=1)
+
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=(attn_mask is None))
+        out = out.transpose(1, 2).contiguous().view(B, S, -1)
+        return self.wo(out)
+
+
+class ReLU2MLP(nn.Module):
+    def __init__(self, d_model: int, d_ff: int):
+        super().__init__()
+        self.w_up = nn.Linear(d_model, d_ff, bias=False)
+        self.w_down = nn.Linear(d_ff, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.relu(self.w_up(x)).square())
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, cfg: PolisConfig):
+        super().__init__()
+        self.n1 = RMSNorm(cfg.d_model)
+        self.attn = CausalPrefixAttention(cfg)
+        self.n2 = RMSNorm(cfg.d_model)
+        self.mlp = ReLU2MLP(cfg.d_model, cfg.d_ff)
+
+    def forward(self, x, pos_ids, cos_c, sin_c, attn_mask, ve=None):
+        x = x + self.attn(self.n1(x), pos_ids, cos_c, sin_c, attn_mask, ve=ve)
+        x = x + self.mlp(self.n2(x))
+        return x
+
+
+class MTPHead(nn.Module):
+    """DeepSeek/Gloeckle tarzı hafif Multi-Token Prediction (k=1,2 adım ileri öngörü)."""
+    def __init__(self, d_model: int, d_ff: int):
+        super().__init__()
+        self.nh = RMSNorm(d_model)
+        self.ne = RMSNorm(d_model)
+        self.proj = nn.Linear(2 * d_model, d_model, bias=False)
+        self.n_mlp = RMSNorm(d_model)
+        self.mlp = ReLU2MLP(d_model, d_ff)
+
+    def forward(self, h: torch.Tensor, next_emb: torch.Tensor) -> torch.Tensor:
+        x = self.proj(torch.cat([self.nh(h), self.ne(next_emb)], dim=-1))
+        return x + self.mlp(self.n_mlp(x))
+
+
+class PolisWeaveModel(nn.Module):
+    def __init__(self, cfg: PolisConfig):
+        super().__init__()
+        self.cfg = cfg
+        head_dim = cfg.d_model // cfg.n_heads
+        kv_dim = cfg.n_kv_heads * head_dim
+
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.ve_emb = nn.Embedding(cfg.vocab_size, kv_dim)
+        self.x0_norm = RMSNorm(cfg.d_model)
+
+        cos_c, sin_c = precompute_rope(cfg.max_seq_len + 64, head_dim, cfg.rope_theta)
+        self.register_buffer("cos_cache", cos_c, persistent=False)
+        self.register_buffer("sin_cache", sin_c, persistent=False)
+
+        if cfg.n_loops == 1:
+            self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layers)])
+            self.x0_lambdas = nn.Parameter(torch.full((cfg.n_layers,), 0.1))
+            self.unet_lambdas = nn.Parameter(torch.zeros(cfg.n_layers // 2))
+        else:
+            self.prelude = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_prelude)])
+            self.loop_blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_loop_layers)])
+            self.coda = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_coda)])
+            self.loop_inj = nn.Parameter(torch.tensor(0.25))
+
+        self.norm_f = RMSNorm(cfg.d_model)
+        self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+        self.lm_head.weight = self.tok_emb.weight  # Tied embeddings
+
+        self.mtp_heads = nn.ModuleList(
+            [MTPHead(cfg.d_model, cfg.d_ff // 2) for _ in range(max(0, cfg.mtp_depth - 1))]
+        )
+        self.apply(self._init_weights)
+
+    def _init_weights(self, m):
+        if isinstance(m, nn.Linear):
+            nn.init.normal_(m.weight, mean=0.0, std=0.02)
+        elif isinstance(m, nn.Embedding):
+            nn.init.normal_(m.weight, mean=0.0, std=0.02)
+
+    def softcap_logits(self, h: torch.Tensor) -> torch.Tensor:
+        logits = F.linear(self.norm_f(h), self.lm_head.weight)
+        cap = self.cfg.softcap
+        return cap * torch.tanh(logits.float() / cap)
+
+    def encode_hidden(
+        self,
+        input_ids: torch.Tensor,
+        pos_ids: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        x0 = self.x0_norm(self.tok_emb(input_ids))
+        ve = self.ve_emb(input_ids)
+        x = x0
+
+        if self.cfg.n_loops == 1:
+            skips = []
+            half = self.cfg.n_layers // 2
+            for i, blk in enumerate(self.blocks):
+                if i < half:
+                    skips.append(x)
+                else:
+                    x = x + self.unet_lambdas[i - half] * skips[self.cfg.n_layers - 1 - i]
+                x = x + self.x0_lambdas[i] * x0
+                use_ve = ve if (i < 2 or i >= self.cfg.n_layers - 2) else None
+                x = blk(x, pos_ids, self.cos_cache, self.sin_cache, attn_mask, ve=use_ve)
+        else:
+            for i, blk in enumerate(self.prelude):
+                x = blk(x, pos_ids, self.cos_cache, self.sin_cache, attn_mask, ve=ve if i == 0 else None)
+            x_pre = x
+            for _ in range(self.cfg.n_loops):
+                x = x + self.loop_inj * x_pre
+                for blk in self.loop_blocks:
+                    x = blk(x, pos_ids, self.cos_cache, self.sin_cache, attn_mask)
+            for i, blk in enumerate(self.coda):
+                x = blk(x, pos_ids, self.cos_cache, self.sin_cache, attn_mask, ve=ve if i == len(self.coda) - 1 else None)
+        return x
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        pos_ids: torch.Tensor,
+        attn_mask: torch.Tensor,
+        doc_ids: torch.Tensor,
+        is_cond: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        h = self.encode_hidden(input_ids, pos_ids, attn_mask)
+        B, S = input_ids.shape
+
+        # Ana sonraki-token kaybı (t -> t+1)
+        logits0 = self.softcap_logits(h[:, :-1, :])
+        tgt0 = input_ids[:, 1:].long()
+        valid0 = (doc_ids[:, :-1] >= 0) & (doc_ids[:, :-1] == doc_ids[:, 1:]) & (~is_cond[:, 1:])
+        loss0 = F.cross_entropy(
+            logits0.reshape(-1, logits0.size(-1)),
+            torch.where(valid0, tgt0, -100).reshape(-1),
+            ignore_index=-100,
+        )
+
+        # Multi-Token Prediction (k=1, 2 -> t+2, t+3)
+        mtp_loss = torch.zeros_like(loss0)
+        if self.mtp_heads and S > 4:
+            cur_h = h
+            for k, head in enumerate(self.mtp_heads, start=1):
+                # cur_h[t] ve emb[x_{t+k}] -> target x_{t+1+k}
+                shift = k + 1
+                if S <= shift:
+                    break
+                h_slice = cur_h[:, :-shift, :]
+                emb_slice = self.tok_emb(input_ids[:, k:-1])
+                cur_h_next = head(h_slice, emb_slice)
+                logits_k = self.softcap_logits(cur_h_next)
+                tgt_k = input_ids[:, shift:].long()
+                valid_k = (
+                    (doc_ids[:, :-shift] >= 0)
+                    & (doc_ids[:, :-shift] == doc_ids[:, shift:])
+                    & (~is_cond[:, shift:])
+                )
+                lk = F.cross_entropy(
+                    logits_k.reshape(-1, logits_k.size(-1)),
+                    torch.where(valid_k, tgt_k, -100).reshape(-1),
+                    ignore_index=-100,
+                )
+                mtp_loss = mtp_loss + lk
+                # Zincirleme derinlik için h'yi kısalt
+                cur_h = F.pad(cur_h_next, (0, 0, 0, shift))
+            mtp_loss = mtp_loss / len(self.mtp_heads)
+
+        total_loss = loss0 + 0.30 * mtp_loss
+        return total_loss, loss0.detach()
