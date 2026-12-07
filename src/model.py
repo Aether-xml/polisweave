@@ -1,6 +1,5 @@
-import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -10,13 +9,12 @@ import torch.nn.functional as F
 @dataclass
 class PolisConfig:
     vocab_size: int = 328
-    max_seq_len: int = 1536
+    max_seq_len: int = 1280
     d_model: int = 384
     n_heads: int = 6
     n_kv_heads: int = 2
     d_ff: int = 1152
     n_layers: int = 16
-    # Looped ablation desteği (n_loops=1 standart Wide-Shallow 16L)
     n_prelude: int = 2
     n_loop_layers: int = 4
     n_loops: int = 1
@@ -47,14 +45,12 @@ def precompute_rope(max_len: int, head_dim: int, theta: float = 10000.0):
 
 
 def apply_rope(x: torch.Tensor, pos_ids: torch.Tensor, cos_cache: torch.Tensor, sin_cache: torch.Tensor) -> torch.Tensor:
-    # x: (B, H, S, D), pos_ids: (B, S)
     pos = pos_ids.clamp(0, cos_cache.size(0) - 1)
-    cos = cos_cache[pos].unsqueeze(1)  # (B, 1, S, D/2)
+    cos = cos_cache[pos].unsqueeze(1)
     sin = sin_cache[pos].unsqueeze(1)
     xf = x.float()
     x1, x2 = xf[..., : xf.size(-1) // 2], xf[..., xf.size(-1) // 2 :]
-    out = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
-    return out.to(x.dtype)
+    return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1).to(x.dtype)
 
 
 class CausalPrefixAttention(nn.Module):
@@ -82,7 +78,9 @@ class CausalPrefixAttention(nn.Module):
         sin_cache: torch.Tensor,
         attn_mask: Optional[torch.Tensor],
         ve: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        past_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        use_cache: bool = False,
+    ):
         B, S, _ = x.shape
         q = self.wq(x).view(B, S, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.wk(x).view(B, S, self.n_kv_heads, self.head_dim).transpose(1, 2)
@@ -94,13 +92,21 @@ class CausalPrefixAttention(nn.Module):
         q = apply_rope(self.q_norm(q), pos_ids, cos_cache, sin_cache)
         k = apply_rope(self.k_norm(k), pos_ids, cos_cache, sin_cache)
 
-        if self.n_rep > 1:
-            k = k.repeat_interleave(self.n_rep, dim=1)
-            v = v.repeat_interleave(self.n_rep, dim=1)
+        if past_kv is not None:
+            k = torch.cat([past_kv[0], k], dim=2)
+            v = torch.cat([past_kv[1], v], dim=2)
+        present_kv = (k, v) if use_cache else None
 
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=(attn_mask is None))
+        if self.n_rep > 1:
+            k_rep = k.repeat_interleave(self.n_rep, dim=1)
+            v_rep = v.repeat_interleave(self.n_rep, dim=1)
+        else:
+            k_rep, v_rep = k, v
+
+        out = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=attn_mask, is_causal=False)
         out = out.transpose(1, 2).contiguous().view(B, S, -1)
-        return self.wo(out)
+        out = self.wo(out)
+        return (out, present_kv) if use_cache else out
 
 
 class ReLU2MLP(nn.Module):
@@ -121,14 +127,18 @@ class TransformerBlock(nn.Module):
         self.n2 = RMSNorm(cfg.d_model)
         self.mlp = ReLU2MLP(cfg.d_model, cfg.d_ff)
 
-    def forward(self, x, pos_ids, cos_c, sin_c, attn_mask, ve=None):
+    def forward(self, x, pos_ids, cos_c, sin_c, attn_mask, ve=None, past_kv=None, use_cache=False):
+        if use_cache:
+            a_out, present = self.attn(self.n1(x), pos_ids, cos_c, sin_c, attn_mask, ve=ve, past_kv=past_kv, use_cache=True)
+            x = x + a_out
+            x = x + self.mlp(self.n2(x))
+            return x, present
         x = x + self.attn(self.n1(x), pos_ids, cos_c, sin_c, attn_mask, ve=ve)
         x = x + self.mlp(self.n2(x))
         return x
 
 
 class MTPHead(nn.Module):
-    """DeepSeek/Gloeckle tarzı hafif Multi-Token Prediction (k=1,2 adım ileri öngörü)."""
     def __init__(self, d_model: int, d_ff: int):
         super().__init__()
         self.nh = RMSNorm(d_model)
@@ -169,7 +179,7 @@ class PolisWeaveModel(nn.Module):
 
         self.norm_f = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
-        self.lm_head.weight = self.tok_emb.weight  # Tied embeddings
+        self.lm_head.weight = self.tok_emb.weight
 
         self.mtp_heads = nn.ModuleList(
             [MTPHead(cfg.d_model, cfg.d_ff // 2) for _ in range(max(0, cfg.mtp_depth - 1))]
@@ -177,9 +187,7 @@ class PolisWeaveModel(nn.Module):
         self.apply(self._init_weights)
 
     def _init_weights(self, m):
-        if isinstance(m, nn.Linear):
-            nn.init.normal_(m.weight, mean=0.0, std=0.02)
-        elif isinstance(m, nn.Embedding):
+        if isinstance(m, (nn.Linear, nn.Embedding)):
             nn.init.normal_(m.weight, mean=0.0, std=0.02)
 
     def softcap_logits(self, h: torch.Tensor) -> torch.Tensor:
@@ -192,10 +200,25 @@ class PolisWeaveModel(nn.Module):
         input_ids: torch.Tensor,
         pos_ids: torch.Tensor,
         attn_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        past_kvs: Optional[List] = None,
+        use_cache: bool = False,
+    ):
         x0 = self.x0_norm(self.tok_emb(input_ids))
         ve = self.ve_emb(input_ids)
         x = x0
+        new_kvs = [] if use_cache else None
+        kv_idx = 0
+
+        def run_blk(blk, x_in, use_ve_now):
+            nonlocal kv_idx
+            ve_t = ve if use_ve_now else None
+            pkv = past_kvs[kv_idx] if (past_kvs is not None) else None
+            kv_idx += 1
+            if use_cache:
+                x_out, nkv = blk(x_in, pos_ids, self.cos_cache, self.sin_cache, attn_mask, ve=ve_t, past_kv=pkv, use_cache=True)
+                new_kvs.append(nkv)
+                return x_out
+            return blk(x_in, pos_ids, self.cos_cache, self.sin_cache, attn_mask, ve=ve_t)
 
         if self.cfg.n_loops == 1:
             skips = []
@@ -206,19 +229,19 @@ class PolisWeaveModel(nn.Module):
                 else:
                     x = x + self.unet_lambdas[i - half] * skips[self.cfg.n_layers - 1 - i]
                 x = x + self.x0_lambdas[i] * x0
-                use_ve = ve if (i < 2 or i >= self.cfg.n_layers - 2) else None
-                x = blk(x, pos_ids, self.cos_cache, self.sin_cache, attn_mask, ve=use_ve)
+                x = run_blk(blk, x, (i < 2 or i >= self.cfg.n_layers - 2))
         else:
             for i, blk in enumerate(self.prelude):
-                x = blk(x, pos_ids, self.cos_cache, self.sin_cache, attn_mask, ve=ve if i == 0 else None)
+                x = run_blk(blk, x, i == 0)
             x_pre = x
             for _ in range(self.cfg.n_loops):
                 x = x + self.loop_inj * x_pre
                 for blk in self.loop_blocks:
-                    x = blk(x, pos_ids, self.cos_cache, self.sin_cache, attn_mask)
+                    x = run_blk(blk, x, False)
             for i, blk in enumerate(self.coda):
-                x = blk(x, pos_ids, self.cos_cache, self.sin_cache, attn_mask, ve=ve if i == len(self.coda) - 1 else None)
-        return x
+                x = run_blk(blk, x, i == len(self.coda) - 1)
+
+        return (x, new_kvs) if use_cache else x
 
     def forward(
         self,
@@ -231,7 +254,6 @@ class PolisWeaveModel(nn.Module):
         h = self.encode_hidden(input_ids, pos_ids, attn_mask)
         B, S = input_ids.shape
 
-        # Ana sonraki-token kaybı (t -> t+1)
         logits0 = self.softcap_logits(h[:, :-1, :])
         tgt0 = input_ids[:, 1:].long()
         valid0 = (doc_ids[:, :-1] >= 0) & (doc_ids[:, :-1] == doc_ids[:, 1:]) & (~is_cond[:, 1:])
@@ -241,12 +263,10 @@ class PolisWeaveModel(nn.Module):
             ignore_index=-100,
         )
 
-        # Multi-Token Prediction (k=1, 2 -> t+2, t+3)
         mtp_loss = torch.zeros_like(loss0)
         if self.mtp_heads and S > 4:
             cur_h = h
             for k, head in enumerate(self.mtp_heads, start=1):
-                # cur_h[t] ve emb[x_{t+k}] -> target x_{t+1+k}
                 shift = k + 1
                 if S <= shift:
                     break
@@ -266,9 +286,7 @@ class PolisWeaveModel(nn.Module):
                     ignore_index=-100,
                 )
                 mtp_loss = mtp_loss + lk
-                # Zincirleme derinlik için h'yi kısalt
                 cur_h = F.pad(cur_h_next, (0, 0, 0, shift))
             mtp_loss = mtp_loss / len(self.mtp_heads)
 
-        total_loss = loss0 + 0.30 * mtp_loss
-        return total_loss, loss0.detach()
+        return loss0 + 0.30 * mtp_loss, loss0.detach()

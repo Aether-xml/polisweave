@@ -1,14 +1,9 @@
-import os
 import numpy as np
 import torch
 
 
 class PackedUrbanDataset:
-    """
-    uint16 memmap dizilerini seq_len içine sıfır-sızıntılı olarak paketler.
-    Her örneğin kendi RoPE pos_ids ve Prefix-LM maskesi korunur; deterministik devam (resume) destekler.
-    """
-    def __init__(self, data_dir: str, split: str, seq_len: int = 1536, pad_id: int = 0, seed: int = 42):
+    def __init__(self, data_dir: str, split: str, seq_len: int = 1280, pad_id: int = 0, seed: int = 42):
         self.tokens = np.memmap(f"{data_dir}/{split}_tokens.bin", dtype=np.uint16, mode="r")
         self.offsets = np.load(f"{data_dir}/{split}_offsets.npy")
         self.cond_lens = np.load(f"{data_dir}/{split}_cond_lens.npy")
@@ -23,8 +18,7 @@ class PackedUrbanDataset:
         return rng.permutation(self.n_samples)
 
     def pack_batch(self, order: np.ndarray, cursor: int, batch_size: int):
-        S = self.seq_len
-        B = batch_size
+        S, B = self.seq_len, batch_size
         ids_b = np.full((B, S), self.pad_id, dtype=np.int64)
         pos_b = np.zeros((B, S), dtype=np.int64)
         doc_b = np.full((B, S), -1, dtype=np.int32)
@@ -32,8 +26,7 @@ class PackedUrbanDataset:
 
         cur = cursor
         for b in range(B):
-            fill = 0
-            doc_idx = 0
+            fill, doc_idx = 0, 0
             while cur < len(order):
                 si = int(order[cur])
                 st, en = int(self.offsets[si]), int(self.offsets[si + 1])
@@ -62,17 +55,18 @@ class PackedUrbanDataset:
         )
 
 
-def build_prefix_packed_mask(doc_ids: torch.Tensor, is_cond: torch.Tensor) -> torch.Tensor:
+def build_prefix_packed_mask(doc_ids: torch.Tensor, is_cond: torch.Tensor, dtype: torch.dtype = torch.float16) -> torch.Tensor:
     """
-    SDPA uyumlu boolean maske (True=dikkat et, False=maskele).
-    <PAD> satırlarında tümü False kaynaklı NaN oluşmaması için i==j köşegeni her zaman açık bırakılır.
+    T4 mem_efficient SDPA çekirdeğini tetikleyen float16 toplamsal bias maskesi (0.0=izinli, -1e4=maskeli).
     """
     B, S = doc_ids.shape
     device = doc_ids.device
     idx = torch.arange(S, device=device)
-    causal = idx.unsqueeze(0) <= idx.unsqueeze(1)  # (S, S)
+    causal = idx.unsqueeze(0) <= idx.unsqueeze(1)
     same_doc = (doc_ids.unsqueeze(2) == doc_ids.unsqueeze(1)) & (doc_ids.unsqueeze(2) >= 0)
     both_cond = is_cond.unsqueeze(2) & is_cond.unsqueeze(1)
     pad_diag = (doc_ids.unsqueeze(2) < 0) & torch.eye(S, device=device, dtype=torch.bool).unsqueeze(0)
     allow = (same_doc & (causal.unsqueeze(0) | both_cond)) | pad_diag
-    return allow.unsqueeze(1)  # (B, 1, S, S)
+    bias = torch.zeros(allow.shape, device=device, dtype=dtype)
+    bias.masked_fill_(~allow, -1e4)
+    return bias.unsqueeze(1)
