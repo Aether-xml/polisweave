@@ -58,7 +58,7 @@ def apply_rope(x: torch.Tensor, pos_ids: torch.Tensor, cos_cache: torch.Tensor, 
 
 
 class CausalPrefixAttention(nn.Module):
-    def __init__(self, cfg: PolisConfig):
+    def __init__(self, cfg: PolisConfig, use_ve: bool = True):
         super().__init__()
         self.n_heads = cfg.n_heads
         self.n_kv_heads = cfg.n_kv_heads
@@ -72,7 +72,7 @@ class CausalPrefixAttention(nn.Module):
         self.wo = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
-        self.ve_gate = nn.Parameter(torch.tensor(0.25))
+        self.ve_gate = nn.Parameter(torch.tensor(0.25)) if use_ve else None
 
     def forward(
         self,
@@ -88,7 +88,7 @@ class CausalPrefixAttention(nn.Module):
         k = self.wk(x).view(B, S, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.wv(x).view(B, S, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        if ve is not None:
+        if ve is not None and self.ve_gate is not None:
             v = v + self.ve_gate * ve.view(B, S, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
         q = apply_rope(self.q_norm(q), pos_ids, cos_cache, sin_cache)
@@ -114,10 +114,10 @@ class ReLU2MLP(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, cfg: PolisConfig):
+    def __init__(self, cfg: PolisConfig, use_ve: bool = True):
         super().__init__()
         self.n1 = RMSNorm(cfg.d_model)
-        self.attn = CausalPrefixAttention(cfg)
+        self.attn = CausalPrefixAttention(cfg, use_ve=use_ve)
         self.n2 = RMSNorm(cfg.d_model)
         self.mlp = ReLU2MLP(cfg.d_model, cfg.d_ff)
 
@@ -158,13 +158,13 @@ class PolisWeaveModel(nn.Module):
         self.register_buffer("sin_cache", sin_c, persistent=False)
 
         if cfg.n_loops == 1:
-            self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layers)])
+            self.blocks = nn.ModuleList([TransformerBlock(cfg, use_ve=(i < 2 or i >= cfg.n_layers - 2)) for i in range(cfg.n_layers)])
             self.x0_lambdas = nn.Parameter(torch.full((cfg.n_layers,), 0.1))
             self.unet_lambdas = nn.Parameter(torch.zeros(cfg.n_layers // 2))
         else:
-            self.prelude = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_prelude)])
-            self.loop_blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_loop_layers)])
-            self.coda = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_coda)])
+            self.prelude = nn.ModuleList([TransformerBlock(cfg, use_ve=(i == 0)) for i in range(cfg.n_prelude)])
+            self.loop_blocks = nn.ModuleList([TransformerBlock(cfg, use_ve=False) for _ in range(cfg.n_loop_layers)])
+            self.coda = nn.ModuleList([TransformerBlock(cfg, use_ve=(i == cfg.n_coda - 1)) for i in range(cfg.n_coda)])
             self.loop_inj = nn.Parameter(torch.tensor(0.25))
 
         self.norm_f = RMSNorm(cfg.d_model)
