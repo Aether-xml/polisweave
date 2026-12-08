@@ -1,6 +1,7 @@
 import math
 from typing import Dict, List
 import numpy as np
+import shapely
 from shapely.geometry import LineString, Polygon
 import torch
 import torch.nn.functional as F
@@ -14,11 +15,10 @@ def generate_with_grammar(
     tok: PolisTokenizer,
     prompt_ids: List[int],
     device: torch.device,
-    max_new_tokens: int = 600,
-    temperature: float = 0.85,
-    top_p: float = 0.92,
+    max_new_tokens: int = 920,
+    temperature: float = 0.78,
+    top_p: float = 0.90,
 ) -> List[int]:
-    """KV-Cache destekli, 30x daha hızlı Sonlu-Durum Gramer Maskeli Prefix-LM üretici."""
     model.eval()
     seq = list(prompt_ids)
     cond_len = len(seq)
@@ -84,9 +84,11 @@ def generate_with_grammar(
 
 
 def compute_urban_metrics(tok: PolisTokenizer, token_seqs: List[List[int]]) -> Dict[str, float]:
-    valid_polys, total_polys = 0, 0
+    valid_polys, total_polys, complex_polys = 0, 0, 0
+    overlap_bldgs, road_hit_bldgs = 0, 0
     align_errs: List[float] = []
     bcrs: List[float] = []
+    areas: List[float] = []
     road_counts, bldg_counts = [], []
 
     for seq in token_seqs:
@@ -101,6 +103,7 @@ def compute_urban_metrics(tok: PolisTokenizer, token_seqs: List[List[int]]) -> D
                 dx, dy = pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]
                 r_angles.append(math.degrees(math.atan2(dy, dx)) % 90.0)
 
+        valid_tile_polys = []
         area_sum = 0.0
         for _, pts in bldgs:
             total_polys += 1
@@ -109,7 +112,11 @@ def compute_urban_metrics(tok: PolisTokenizer, token_seqs: List[List[int]]) -> D
             poly = Polygon(pts)
             if poly.is_valid and poly.area > 0:
                 valid_polys += 1
+                if len(pts) >= 5:
+                    complex_polys += 1
                 area_sum += poly.area
+                areas.append(float(poly.area))
+                valid_tile_polys.append(poly)
                 if r_lines:
                     c = poly.centroid
                     nearest_i = min(range(len(r_lines)), key=lambda k: r_lines[k].distance(c))
@@ -123,12 +130,34 @@ def compute_urban_metrics(tok: PolisTokenizer, token_seqs: List[List[int]]) -> D
                     diff = abs(best_ang - r_angles[nearest_i])
                     align_errs.append(min(diff, 90.0 - diff))
 
+        # Bina-Bina Örtüşme & Bina-Yol Çakışma Kontrolü
+        if len(valid_tile_polys) >= 2:
+            tree = shapely.STRtree(valid_tile_polys)
+            idx_a, idx_b = tree.query(valid_tile_polys, predicate="intersects")
+            overlapping = set()
+            for a, b in zip(idx_a, idx_b):
+                if a < b:
+                    inter = valid_tile_polys[a].intersection(valid_tile_polys[b]).area
+                    if inter > 0.08 * min(valid_tile_polys[a].area, valid_tile_polys[b].area):
+                        overlapping.add(int(a))
+                        overlapping.add(int(b))
+            overlap_bldgs += len(overlapping)
+
+        if r_lines and valid_tile_polys:
+            rtree = shapely.STRtree(r_lines)
+            b_hit, r_hit = rtree.query(valid_tile_polys, predicate="intersects")
+            road_hit_bldgs += len(set(int(x) for x in b_hit))
+
         bcrs.append(area_sum / ((GRID_SIZE - 1) ** 2))
 
     return {
         "eval/valid_poly_pct": 100.0 * valid_polys / max(1, total_polys),
+        "eval/complex_bldg_pct": 100.0 * complex_polys / max(1, valid_polys),
+        "eval/bldg_overlap_pct": 100.0 * overlap_bldgs / max(1, valid_polys),
+        "eval/road_collision_pct": 100.0 * road_hit_bldgs / max(1, valid_polys),
         "eval/road_align_err_deg": float(np.median(align_errs)) if align_errs else 45.0,
         "eval/mean_bcr": float(np.mean(bcrs)) if bcrs else 0.0,
         "eval/mean_roads": float(np.mean(road_counts)) if road_counts else 0.0,
         "eval/mean_bldgs": float(np.mean(bldg_counts)) if bldg_counts else 0.0,
+        "_areas": areas,
     }

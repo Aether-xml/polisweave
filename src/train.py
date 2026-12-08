@@ -334,7 +334,7 @@ def main():
                     gen = generate_with_grammar(ema_model, tok, prompt, device, max_new_tokens=600)
                     samples.append(gen)
                     svg_cards.append(tok.render_svg(gen, size_px=300, title=f"{cname} @ {step+1}"))
-                urb = compute_urban_metrics(tok, samples)
+                urb = compute_urban_metrics(tok, samples); urb.pop("_areas", None)
                 is_best = val_l < best_val
                 if is_best:
                     best_val = val_l

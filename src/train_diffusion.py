@@ -460,7 +460,7 @@ def main():
                     gen = generate_diffusion_remdm(ema_net, tok, prompt, device, gen_len=480, steps=48)
                     samples.append(gen)
                     svg_cards.append(tok.render_svg(gen, size_px=300, title=f"MDLM {cname} @ {step+1}"))
-                urb = compute_urban_metrics(tok, samples)
+                urb = compute_urban_metrics(tok, samples); urb.pop("_areas", None)
                 is_best = val_ce < best_val
                 if is_best:
                     best_val = val_ce

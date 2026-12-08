@@ -117,7 +117,9 @@ def main():
                 clen = int(cond_lens[si])
                 full = tokens[st:en].tolist()
                 prompt = full[:clen]
-                gen_full = generate_with_grammar(model, tok, prompt, device, max_new_tokens=620, temperature=0.80, top_p=0.92)
+                if split == "zeroshot" and len(prompt) > 1 and prompt[1] >= tok.tok2id["<CITY_00>"] and prompt[1] < tok.x_offset:
+                    prompt[1] = tok.CITY_UNK
+                gen_full = generate_with_grammar(model, tok, prompt, device, max_new_tokens=940, temperature=0.75, top_p=0.90)
 
                 gen_vis = split_cond_and_gen_for_svg(tok, gen_full, clen, ttype)
                 gt_vis = split_cond_and_gen_for_svg(tok, full, clen, ttype)
@@ -139,7 +141,9 @@ def main():
                 "gen_bcr": round(m_gen["eval/mean_bcr"], 3),
                 "gt_bcr": round(m_gt["eval/mean_bcr"], 3),
             }
-            print(f"[BENCH] {key:28s} | poly={m_gen['eval/valid_poly_pct']:5.1f}% | align_err: Gen={m_gen['eval/road_align_err_deg']:.1f}deg vs Real={m_gt['eval/road_align_err_deg']:.1f}deg | BCR: {m_gen['eval/mean_bcr']:.3f} vs {m_gt['eval/mean_bcr']:.3f}")
+            a_g, a_r = np.sort(m_gen["_areas"]), np.sort(m_gt["_areas"])
+            w1_area = float(np.mean(np.abs(np.interp(np.linspace(0,1,200), np.linspace(0,1,max(1,len(a_g))), a_g if len(a_g) else [0]) - np.interp(np.linspace(0,1,200), np.linspace(0,1,max(1,len(a_r))), a_r if len(a_r) else [0]))))
+            print(f"[BENCH] {key:26s} | poly={m_gen['eval/valid_poly_pct']:5.1f}% | ovlp={m_gen['eval/bldg_overlap_pct']:4.1f}% | r_hit={m_gen['eval/road_collision_pct']:4.1f}% | cmplx={m_gen['eval/complex_bldg_pct']:4.1f}% vs {m_gt['eval/complex_bldg_pct']:4.1f}% | align={m_gen['eval/road_align_err_deg']:.1f} vs {m_gt['eval/road_align_err_deg']:.1f}deg | BCR={m_gen['eval/mean_bcr']:.3f} vs {m_gt['eval/mean_bcr']:.3f} | areaW1={w1_area:.1f}")
 
     os.makedirs("/kaggle/working", exist_ok=True)
     html_out = f"""<!doctype html><html><head><meta charset="utf-8"><title>PolisWeave Showcase</title>
