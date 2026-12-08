@@ -176,6 +176,7 @@ class PolisWeaveModel(nn.Module):
             self.loop_blocks = nn.ModuleList([TransformerBlock(cfg, use_ve=False) for _ in range(cfg.n_loop_layers)])
             self.coda = nn.ModuleList([TransformerBlock(cfg, use_ve=(i == cfg.n_coda - 1)) for i in range(cfg.n_coda)])
             self.loop_inj = nn.Parameter(torch.tensor(0.25))
+            self.loop_step_emb = nn.Parameter(torch.randn(cfg.n_loops, cfg.d_model) * 0.01)
 
         self.norm_f = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
@@ -234,8 +235,8 @@ class PolisWeaveModel(nn.Module):
             for i, blk in enumerate(self.prelude):
                 x = run_blk(blk, x, i == 0)
             x_pre = x
-            for _ in range(self.cfg.n_loops):
-                x = x + self.loop_inj * x_pre
+            for li in range(self.cfg.n_loops):
+                x = x + self.loop_inj * x_pre + self.loop_step_emb[li]
                 for blk in self.loop_blocks:
                     x = run_blk(blk, x, False)
             for i, blk in enumerate(self.coda):
