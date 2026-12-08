@@ -225,6 +225,8 @@ def main():
             def _bg_upload():
                 try:
                     api.upload_file(path_or_fileobj=ckpt_local, path_in_repo=f"{args.run_name}/latest.pt", repo_id=hf_ckpt_repo, repo_type="model")
+                    if step_now % 3000 == 0:
+                        api.super_squash_history(repo_id=hf_ckpt_repo, repo_type="model", branch="main", commit_message="Auto-squash LFS")
                     if is_best and os.path.exists(best_p):
                         api.upload_file(path_or_fileobj=best_p, path_in_repo=f"{args.run_name}/best_ema.pt", repo_id=hf_ckpt_repo, repo_type="model")
                 except Exception as exc:
