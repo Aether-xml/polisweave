@@ -70,8 +70,12 @@ def main():
     hf_ckpt_repo = f"{hf_user}/polisweave-checkpoints"
     run_name = "polisweave-base-22m"
 
+    print("[INPUT] /kaggle/input icerigi:", os.listdir("/kaggle/input") if os.path.exists("/kaggle/input") else [])
     ckpt_path = find_or_download_best(hf_ckpt_repo, run_name, hf_token)
-    cleanup_and_push_hf(api, hf_ckpt_repo, ckpt_path, run_name)
+    try:
+        cleanup_and_push_hf(api, hf_ckpt_repo, ckpt_path, run_name)
+    except Exception as e:
+        print(f"[HF WARN] Yedekleme atlandi (benchmark devam ediyor): {e}")
 
     data_dir = "/tmp/polisweave_memmap"
     os.makedirs(data_dir, exist_ok=True)
