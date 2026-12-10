@@ -9,7 +9,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Polygon as MplPoly
 import numpy as np
-import onnxruntime as ort
+try:
+    import onnxruntime as ort
+except ImportError:
+    import subprocess
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "onnxruntime"])
+    import onnxruntime as ort
 import torch
 import torch.nn.functional as F
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
@@ -439,7 +444,7 @@ Metrics: `poly` = valid non-self-intersecting polygon %; `ovlp` = building-build
 
 Measured on CPU (`onnxruntime`, opset 17, KV-cache wrapper `src/export_onnx.py`) against the exported FP32 ONNX graph across **{ob['n_tokens']}** real decode steps from 12 `val` prompts (`max_logit_diff` between PyTorch and ONNX FP32 was `0.0000` on the initial test probe).
 
-| Model | FP32 Size | INT8 Size | Mean KL (INT8 \|\| FP32) | 99th-pct KL | Top-1 Token Agreement | Max Logit Diff |
+| Model | FP32 Size | INT8 Size | Mean KL (INT8 \\|\\| FP32) | 99th-pct KL | Top-1 Token Agreement | Max Logit Diff |
 |---|---:|---:|---:|---:|---:|---:|
 | `polisweave-base-22m` | {ob['fp32_mb']} MB | **{ob['int8_mb']} MB** | {ob['mean_kl']} | {ob['p99_kl']} | **{ob['top1_agree_pct']}%** | {ob['max_logit_diff']} |
 | `polisweave-looped-10m` | {ol['fp32_mb']} MB | {ol['int8_mb']} MB | {ol['mean_kl']} | {ol['p99_kl']} | {ol['top1_agree_pct']}% | {ol['max_logit_diff']} |
