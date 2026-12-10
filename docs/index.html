@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>PolisWeave — Tarayıcıda Canlı Şehir DNA Tasarımcısı</title>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<style>
+  :root { --bg:#020617; --card:#0f172a; --muted:#94a3b8; --accent:#38bdf8; --border:#1e293b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:#f8fafc; font-family:system-ui,-apple-system,sans-serif; padding:12px; }
+  .wrap { max-width:980px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+  h1 { margin:0; font-size:1.25rem; background:linear-gradient(90deg,#38bdf8,#a855f7); -webkit-background-clip:text; -webkit-text-fill-color:transparent; }
+  .links a { color:#38bdf8; text-decoration:none; font-size:0.82rem; margin-left:8px; border:1px solid var(--border); padding:4px 8px; border-radius:6px; display:inline-block; }
+  .grid { display:grid; grid-template-columns:1fr; gap:12px; }
+  @media(min-width:780px){ .grid { grid-template-columns:330px 1fr; } }
+  .panel { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px; }
+  label { display:block; font-size:0.78rem; color:var(--muted); margin:8px 0 4px; }
+  select, input[type=range], button { width:100%; border-radius:8px; border:1px solid var(--border); background:#1e293b; color:#f8fafc; padding:8px; font-size:0.88rem; }
+  .row-btn { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
+  button.primary { background:linear-gradient(135deg,#0284c7,#7c3aed); border:none; font-weight:700; cursor:pointer; }
+  button.primary:disabled { opacity:0.5; cursor:not-allowed; }
+  button.sec { cursor:pointer; }
+  .canvas-box { position:relative; width:100%; aspect-ratio:1/1; background:#090e1a; border-radius:12px; border:1px solid var(--border); overflow:hidden; touch-action:none; }
+  svg { width:100%; height:100%; display:block; }
+  .status { font-family:monospace; font-size:0.78rem; color:#38bdf8; margin-top:8px; min-height:20px; }
+  .tools { display:flex; gap:6px; flex-wrap:wrap; margin-top:4px; }
+  .pill { width:auto; padding:5px 9px; font-size:0.76rem; border-radius:99px; border:1px solid var(--border); background:#1e293b; color:#cbd5e1; cursor:pointer; }
+  .pill.active { background:#0284c7; color:#fff; border-color:#38bdf8; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>PolisWeave-22M (INT8 ONNX)</h1>
+      <div style="font-size:0.78rem;color:var(--muted)">Sunucusuz Tarayıcıda Vektörel Şehir Üretimi · 56 Küresel Şehir DNA'sı</div>
+    </div>
+    <div class="links">
+      <a href="polisweave_urban_dna.html" target="_blank">Urban DNA Atlası</a>
+      <a href="polisweave_faz5_duel.html" target="_blank">3-Model Düellosu</a>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="panel">
+      <label>Şehir DNA'sı Seç</label>
+      <select id="citySelect"></select>
+
+      <label>Çalışma Modu</label>
+      <select id="modeSelect">
+        <option value="uncond">1. Sıfırdan Şehir Üret (Unconditional)</option>
+        <option value="roads2bldgs">2. Yol Çiz → Binaları Ör (Roads→Bldgs)</option>
+        <option value="infill">3. Parça Çiz → Mahalleyi Tamamla (Infill)</option>
+      </select>
+
+      <label>Çizim Fırçası (Haritaya dokun/sürükle)</label>
+      <div class="tools" id="brushTools">
+        <button class="pill active" data-cls="R_ART">Ana Cadde</button>
+        <button class="pill" data-cls="R_STR">Sokak</button>
+        <button class="pill" data-cls="R_ALY">Ara Yol</button>
+        <button class="pill" data-cls="CLEAR">Temizle</button>
+      </div>
+
+      <label>Hazır Yol Şablonu (Mod 2/3 için tek tık)</label>
+      <div class="tools">
+        <button class="pill" id="preGrid">Grid Kavşak</button>
+        <button class="pill" id="preCurve">Kıvrımlı Yol</button>
+        <button class="pill" id="preRound">Bulvar + Döner</button>
+      </div>
+
+      <label>Yaratıcılık (Temperature: <span id="tempVal">0.75</span>)</label>
+      <input type="range" id="tempRange" min="0.35" max="1.15" step="0.05" value="0.75" />
+
+      <label>Görünüm</label>
+      <div class="tools">
+        <button class="pill active" id="view2d">2D Kuşbakışı</button>
+        <button class="pill" id="view3d">2.5D İzometrik</button>
+      </div>
+
+      <div class="row-btn">
+        <button class="primary" id="genBtn" disabled>Model Yükleniyor...</button>
+        <button class="sec" id="stopBtn" disabled>Durdur</button>
+      </div>
+      <div class="status" id="statusTxt">ONNX (~20.7 MB) ve sözlük indiriliyor...</div>
+    </div>
+
+    <div class="panel" style="padding:8px;">
+      <div class="canvas-box" id="canvasBox">
+        <svg id="mapSvg" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const HF_BASE = "https://huggingface.co/aethertp/polisweave-checkpoints/resolve/main/web";
+let session = null, vocab = null, stopFlag = false;
+let userRoads = [], genRoads = [], genBldgs = [];
+let curStroke = null, activeBrush = "R_ART", is3D = false;
+
+const svg = document.getElementById("mapSvg");
+const statusTxt = document.getElementById("statusTxt");
+const genBtn = document.getElementById("genBtn");
+const stopBtn = document.getElementById("stopBtn");
+const citySel = document.getElementById("citySelect");
+const modeSel = document.getElementById("modeSelect");
+
+document.getElementById("tempRange").oninput = e => document.getElementById("tempVal").textContent = e.target.value;
+document.querySelectorAll("#brushTools .pill[data-cls]").forEach(btn => {
+  btn.onclick = () => {
+    if (btn.dataset.cls === "CLEAR") { userRoads = []; genRoads = []; genBldgs = []; render(); return; }
+    document.querySelectorAll("#brushTools .pill").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeBrush = btn.dataset.cls;
+  };
+});
+document.getElementById("view2d").onclick = () => { is3D = false; document.getElementById("view2d").classList.add("active"); document.getElementById("view3d").classList.remove("active"); render(); };
+document.getElementById("view3d").onclick = () => { is3D = true; document.getElementById("view3d").classList.add("active"); document.getElementById("view2d").classList.remove("active"); render(); };
+
+// Hazır yol şablonları
+document.getElementById("preGrid").onclick = () => {
+  userRoads = [
+    {cls:"R_ART", pts:[[0,64],[127,64]]},
+    {cls:"R_STR", pts:[[42,0],[42,127]]},
+    {cls:"R_STR", pts:[[86,0],[86,127]]},
+    {cls:"R_STR", pts:[[0,24],[127,24]]},
+    {cls:"R_STR", pts:[[0,104],[127,104]]},
+  ];
+  genRoads=[]; genBldgs=[]; modeSel.value="roads2bldgs"; render();
+};
+document.getElementById("preCurve").onclick = () => {
+  userRoads = [
+    {cls:"R_STR", pts:[[10,120],[35,80],[65,55],[115,20]]},
+    {cls:"R_STR", pts:[[65,55],[95,95],[120,115]]},
+    {cls:"R_ALY", pts:[[35,80],[10,40]]},
+  ];
+  genRoads=[]; genBldgs=[]; modeSel.value="infill"; render();
+};
+document.getElementById("preRound").onclick = () => {
+  const ring = [];
+  for(let a=0;a<=360;a+=45){ const r=a*Math.PI/180; ring.push([Math.round(64+14*Math.cos(r)), Math.round(64+14*Math.sin(r))]); }
+  userRoads = [
+    {cls:"R_ART", pts:ring},
+    {cls:"R_ART", pts:[[0,64],[50,64]]}, {cls:"R_ART", pts:[[78,64],[127,64]]},
+    {cls:"R_STR", pts:[[64,0],[64,50]]}, {cls:"R_STR", pts:[[64,78],[64,127]]},
+  ];
+  genRoads=[]; genBldgs=[]; modeSel.value="roads2bldgs"; render();
+};
+
+function clientToGrid(ev) {
+  const rect = svg.getBoundingClientRect();
+  const cx = (ev.touches ? ev.touches[0].clientX : ev.clientX) - rect.left;
+  const cy = (ev.touches ? ev.touches[0].clientY : ev.clientY) - rect.top;
+  return [
+    Math.max(0, Math.min(127, Math.round((cx / rect.width) * 127))),
+    Math.max(0, Math.min(127, Math.round((1 - cy / rect.height) * 127)))
+  ];
+}
+const box = document.getElementById("canvasBox");
+const startDraw = ev => { ev.preventDefault(); curStroke = { cls: activeBrush, pts: [clientToGrid(ev)] }; userRoads.push(curStroke); render(); };
+const moveDraw = ev => {
+  if (!curStroke) return; ev.preventDefault();
+  const pt = clientToGrid(ev), last = curStroke.pts[curStroke.pts.length - 1];
+  if (Math.hypot(pt[0]-last[0], pt[1]-last[1]) >= 4) { curStroke.pts.push(pt); render(); }
+};
+const endDraw = () => { if (curStroke && curStroke.pts.length < 2) userRoads.pop(); curStroke = null; render(); };
+box.addEventListener("mousedown", startDraw); box.addEventListener("mousemove", moveDraw); window.addEventListener("mouseup", endDraw);
+box.addEventListener("touchstart", startDraw, {passive:false}); box.addEventListener("touchmove", moveDraw, {passive:false}); window.addEventListener("touchend", endDraw);
+
+function proj(gx, gy) {
+  const x = (gx / 127) * 512, y = 512 - (gy / 127) * 512;
+  if (!is3D) return [x, y];
+  const nx = (gx / 127 - 0.5), ny = (gy / 127 - 0.5);
+  return [256 + (nx - ny * 0.65) * 320, 290 - (ny * 0.55 + nx * 0.28) * 280];
+}
+
+function render() {
+  const bCols = { B_UNK:"#cbd5e1", B_LOW:"#e2e8f0", B_MID:"#94a3b8", B_HIGH:"#64748b", B_CIV:"#f59e0b" };
+  const bHeights = { B_UNK:10, B_LOW:7, B_MID:18, B_HIGH:38, B_CIV:22 };
+  const rCols = { R_ART:["#ef4444",5], R_STR:["#3b82f6",3], R_ALY:["#64748b",1.8], R_PTH:["#10b981",1.3] };
+  let out = [];
+  for (const r of [...userRoads, ...genRoads]) {
+    const [col, w] = rCols[r.cls] || ["#3b82f6", 2];
+    const pstr = r.pts.map(p => proj(p[0], p[1]).map(v=>v.toFixed(1)).join(",")).join(" ");
+    out.push(`<polyline points="${pstr}" fill="none" stroke="${col}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`);
+  }
+  const bList = is3D ? [...genBldgs].sort((a,b) => (a.pts[0][1]+a.pts[0][0]) - (b.pts[0][1]+b.pts[0][0])).reverse() : genBldgs;
+  for (const b of bList) {
+    const col = bCols[b.cls] || "#cbd5e1";
+    const basePts = b.pts.map(p => proj(p[0], p[1]));
+    if (!is3D) {
+      out.push(`<polygon points="${basePts.map(p=>p.map(v=>v.toFixed(1)).join(",")).join(" ")}" fill="${col}" fill-opacity="0.86" stroke="#0f172a" stroke-width="0.9"/>`);
+    } else {
+      const h = bHeights[b.cls] || 10;
+      const topPts = basePts.map(([x,y]) => [x, y - h]);
+      for (let i = 0; i < basePts.length; i++) {
+        const j = (i + 1) % basePts.length;
+        const wall = `${basePts[i][0].toFixed(1)},${basePts[i][1].toFixed(1)} ${basePts[j][0].toFixed(1)},${basePts[j][1].toFixed(1)} ${topPts[j][0].toFixed(1)},${topPts[j][1].toFixed(1)} ${topPts[i][0].toFixed(1)},${topPts[i][1].toFixed(1)}`;
+        out.push(`<polygon points="${wall}" fill="#334155" stroke="#1e293b" stroke-width="0.5"/>`);
+      }
+      out.push(`<polygon points="${topPts.map(p=>p.map(v=>v.toFixed(1)).join(",")).join(" ")}" fill="${col}" stroke="#0f172a" stroke-width="0.7"/>`);
+    }
+  }
+  svg.innerHTML = out.join("");
+}
+
+async function init() {
+  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+  ort.env.wasm.numThreads = 1;
+  const vRes = await fetch(`${HF_BASE}/tokenizer_vocab.json`);
+  if (!vRes.ok) throw new Error("Sözlük yüklenemedi (PUBLISH_WEB henüz çalıştırılmamış olabilir): " + vRes.status);
+  vocab = await vRes.json();
+  for (const c of vocab.cities) {
+    const opt = document.createElement("option");
+    opt.value = c.id;
+    opt.textContent = (c.holdout ? "★ [Zero-Shot] " : "") + c.name + ` (${c.arch.replace("ARCH_","")})`;
+    if (c.name === "istanbul_historic") opt.selected = true;
+    citySel.appendChild(opt);
+  }
+  const optUnk = document.createElement("option");
+  optUnk.value = "UNK"; optUnk.textContent = "Karışık / Serbest Şehir";
+  citySel.appendChild(optUnk);
+
+  statusTxt.textContent = "Model indiriliyor (20.7 MB INT8 ONNX)...";
+  session = await ort.InferenceSession.create(`${HF_BASE}/polisweave_base_22m_int8.onnx`, { executionProviders: ["wasm"] });
+  statusTxt.textContent = "Hazır! Bir şehir seçip 'Şehri Üret'e bas veya şablon/yol çiz.";
+  genBtn.disabled = false;
+  genBtn.textContent = "Şehri Üret";
+}
+
+function sampleTopP(logits, allowedIds, temp, topP = 0.90) {
+  let maxL = -Infinity;
+  const masked = new Float32Array(logits.length).fill(-1e9);
+  for (const id of allowedIds) {
+    masked[id] = logits[id] / temp;
+    if (masked[id] > maxL) maxL = masked[id];
+  }
+  let sum = 0; const probs = [];
+  for (const id of allowedIds) { const p = Math.exp(masked[id] - maxL); sum += p; probs.push([id, p]); }
+  probs.sort((a,b) => b[1] - a[1]);
+  let cum = 0, keep = [];
+  for (const [id, p] of probs) { const pn = p / sum; keep.push([id, pn]); cum += pn; if (cum >= topP) break; }
+  const r = Math.random() * cum; let acc = 0;
+  for (const [id, pn] of keep) { acc += pn; if (acc >= r) return id; }
+  return keep[0][0];
+}
+
+function decodeGenTokens(toks) {
+  const rSet = new Set(vocab.road_start_ids), bSet = new Set(vocab.bldg_start_ids);
+  const roads = [], bldgs = [];
+  let i = 0;
+  while (i < toks.length) {
+    const t = toks[i];
+    if (rSet.has(t) || bSet.has(t)) {
+      const isR = rSet.has(t), cls = vocab.tokens[t].slice(1, -1), endT = isR ? vocab.END_R : vocab.END_B;
+      i++; const pts = [];
+      while (i + 1 < toks.length && toks[i] >= vocab.x_offset && toks[i] < vocab.y_offset && toks[i+1] >= vocab.y_offset) {
+        pts.push([toks[i] - vocab.x_offset, toks[i+1] - vocab.y_offset]);
+        i += 2;
+      }
+      if (i < toks.length && toks[i] === endT) i++;
+      if ((isR && pts.length >= 2) || (!isR && pts.length >= 3)) (isR ? roads : bldgs).push({cls, pts});
+    } else i++;
+  }
+  return { roads, bldgs };
+}
+
+async function generate() {
+  stopFlag = false; genBtn.disabled = true; stopBtn.disabled = false;
+  genRoads = []; genBldgs = []; render();
+  const mode = modeSel.value;
+  const temp = parseFloat(document.getElementById("tempRange").value);
+  const cVal = citySel.value;
+
+  let cityTok = vocab.CITY_UNK, archTok = vocab.ARCH_UNK;
+  if (cVal !== "UNK") {
+    const cObj = vocab.cities.find(x => String(x.id) === cVal);
+    if (cObj && !cObj.holdout) cityTok = vocab.tokens.indexOf(`<CITY_${String(cObj.id).padStart(2,"0")}>`);
+    if (cObj) archTok = vocab.tokens.indexOf(`<ARCH_${vocab.archetypes[cObj.arch]}>`);
+  }
+
+  let prompt = [vocab.BOS, cityTok, archTok, vocab.COND_START];
+  if ((mode === "roads2bldgs" || mode === "infill") && userRoads.length > 0) {
+    for (const r of userRoads) {
+      prompt.push(vocab.tokens.indexOf(`<${r.cls}>`));
+      for (const [gx, gy] of r.pts) { prompt.push(vocab.x_offset + gx, vocab.y_offset + gy); }
+      prompt.push(vocab.END_R);
+    }
+  }
+  prompt.push(vocab.COND_END, vocab.GEN_START);
+
+  const C = prompt.length;
+  let pastK = new ort.Tensor("float32", new Float32Array(16 * 1 * 2 * 1 * 64), [16, 1, 2, 1, 64]);
+  let pastV = new ort.Tensor("float32", new Float32Array(16 * 1 * 2 * 1 * 64), [16, 1, 2, 1, 64]);
+  let biasArr = new Float32Array(C * (1 + C));
+  for (let r = 0; r < C; r++) biasArr[r * (1 + C)] = -1e4;
+  let out = await session.run({
+    input_ids: new ort.Tensor("int64", BigInt64Array.from(prompt.map(BigInt)), [1, C]),
+    pos_ids: new ort.Tensor("int64", BigInt64Array.from(prompt.map((_, i) => BigInt(i))), [1, C]),
+    past_k: pastK, past_v: pastV,
+    attn_bias: new ort.Tensor("float32", biasArr, [1, 1, C, 1 + C]),
+  });
+  pastK = out.present_k; pastV = out.present_v;
+  let logits = out.logits.data;
+
+  const genToks = [];
+  let state = "OBJ_START", curIsRoad = true, curPts = 0, curPos = C;
+  const xIds = Array.from({length:128}, (_,i)=>vocab.x_offset+i);
+  const yIds = Array.from({length:128}, (_,i)=>vocab.y_offset+i);
+  const startAll = (mode === "roads2bldgs" && userRoads.length > 0) ? vocab.bldg_start_ids : [...vocab.road_start_ids, ...vocab.bldg_start_ids];
+
+  const t0 = performance.now();
+  for (let step = 0; step < 860 && !stopFlag; step++) {
+    let allowed = [];
+    if (state === "NEED_Y") allowed = yIds;
+    else if (state === "AFTER_Y") {
+      allowed = [...xIds];
+      if (curIsRoad && curPts >= 2) allowed.push(vocab.END_R);
+      if (!curIsRoad && curPts >= 3) allowed.push(vocab.END_B);
+    } else {
+      allowed = [...startAll];
+      if (genToks.length > 10) allowed.push(vocab.EOS);
+    }
+
+    const nxt = sampleTopP(logits, allowed, temp);
+    genToks.push(nxt);
+    if (nxt === vocab.EOS) break;
+
+    if (state === "OBJ_START") { curIsRoad = vocab.road_start_ids.includes(nxt); curPts = 0; state = "AFTER_Y"; }
+    else if (state === "NEED_Y") { curPts++; state = "AFTER_Y"; }
+    else if (state === "AFTER_Y") { state = (nxt === vocab.END_R || nxt === vocab.END_B) ? "OBJ_START" : "NEED_Y"; }
+
+    if (step % 6 === 0 || nxt === vocab.END_R || nxt === vocab.END_B) {
+      const dec = decodeGenTokens(genToks);
+      genRoads = dec.roads; genBldgs = dec.bldgs; render();
+      const dt = (performance.now() - t0) / 1000;
+      statusTxt.textContent = `Üretiliyor: ${step+1} token (${((step+1)/dt).toFixed(1)} tok/s) | ${genRoads.length} yol, ${genBldgs.length} bina`;
+      await new Promise(r => setTimeout(r, 0));
+    }
+
+    const totalLen = pastK.dims[3] + 1;
+    const dBias = new Float32Array(totalLen);
+    dBias[0] = -1e4;
+    out = await session.run({
+      input_ids: new ort.Tensor("int64", BigInt64Array.from([BigInt(nxt)]), [1, 1]),
+      pos_ids: new ort.Tensor("int64", BigInt64Array.from([BigInt(curPos)]), [1, 1]),
+      past_k: pastK, past_v: pastV,
+      attn_bias: new ort.Tensor("float32", dBias, [1, 1, 1, totalLen]),
+    });
+    pastK = out.present_k; pastV = out.present_v; logits = out.logits.data; curPos++;
+  }
+
+  const dec = decodeGenTokens(genToks);
+  genRoads = dec.roads; genBldgs = dec.bldgs; render();
+  const dt = ((performance.now() - t0) / 1000).toFixed(1);
+  statusTxt.textContent = `Tamamlandı (${dt}s) | ${genRoads.length} yol, ${genBldgs.length} bina`;
+  genBtn.disabled = false; stopBtn.disabled = true;
+}
+
+genBtn.onclick = generate;
+stopBtn.onclick = () => { stopFlag = true; };
+init().catch(e => { statusTxt.textContent = "Hata: " + e.message; console.error(e); });
+</script>
+</body>
+</html>
